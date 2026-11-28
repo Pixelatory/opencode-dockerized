@@ -64,6 +64,48 @@ PY
 
 printf '{"port": %s, "password": "%s"}\n' "$port" "$password" > "$CONFIG_DIR/service.json"
 
+# Import host credentials exported by the launcher into this container's own
+# database. OpenCode V2 stores credentials in SQLite, so the legacy auth.json
+# file cannot share them.
+AUTH_IMPORT_FILE="${HOME}/.local/share/opencode/auth-import.json"
+if [[ -s "$AUTH_IMPORT_FILE" ]]; then
+  mapfile -t credentials < <(python3 - "$AUTH_IMPORT_FILE" <<'PY'
+import json
+import sys
+
+try:
+    items = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+if not isinstance(items, list):
+    sys.exit(0)
+for item in items:
+    if isinstance(item, dict):
+        print(f"{item.get('integrationID', '')}\t{item.get('id', '')}")
+PY
+)
+  if (( ${#credentials[@]} > 0 )); then
+    # auth import skips credentials that already exist, so remove the matching
+    # saved account first to pick up a rotated or re-authenticated key.
+    for entry in "${credentials[@]}"; do
+      integration="${entry%%$'\t'*}"
+      credential="${entry#*$'\t'}"
+      if [[ -n "$integration" && -n "$credential" ]]; then
+        opencode auth logout --standalone "$integration" "$credential" \
+          </dev/null >/dev/null 2>&1 || true
+      fi
+    done
+    if opencode auth import --standalone "$AUTH_IMPORT_FILE" \
+         </dev/null >/dev/null 2>&1; then
+      rm -f "$AUTH_IMPORT_FILE"
+    else
+      echo "Warning: failed to import shared credentials from $AUTH_IMPORT_FILE" >&2
+    fi
+  else
+    rm -f "$AUTH_IMPORT_FILE"
+  fi
+fi
+
 if [[ "$locked" == "1" ]]; then
   flock -u 9
   exec 9>&-

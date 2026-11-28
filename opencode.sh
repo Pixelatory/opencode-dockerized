@@ -18,7 +18,6 @@ else
 fi
 
 HOST_CONFIG_DIR="${OPENCODE_HOST_CONFIG_DIR:-$HOME/.config/opencode}"
-HOST_AUTH_FILE="${OPENCODE_HOST_AUTH_FILE:-$HOME/.local/share/opencode/auth.json}"
 CONTAINER_STATE_DIR="${OPENCODE_CONTAINER_STATE_DIR:-$HOME/.local/share/opencode-docker}"
 
 mkdir -p "$HOST_CONFIG_DIR" \
@@ -84,19 +83,6 @@ else
   )
 fi
 
-# Share provider credentials but not the host session database.
-if [[ -r "$HOST_AUTH_FILE" ]]; then
-  touch "$CONTAINER_STATE_DIR/data/auth.json"
-  DOCKER_ARGS+=(-v "$HOST_AUTH_FILE:/home/opencode/.local/share/opencode/auth.json")
-else
-  # Remove an empty placeholder left by an earlier run; a real container-local
-  # auth file is preserved.
-  if [[ -f "$CONTAINER_STATE_DIR/data/auth.json" && ! -s "$CONTAINER_STATE_DIR/data/auth.json" ]]; then
-    rm -f "$CONTAINER_STATE_DIR/data/auth.json"
-  fi
-  echo "Note: $HOST_AUTH_FILE not found; authenticate inside the container." >&2
-fi
-
 # Pass through proxy settings when present.
 for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
   if [[ -n "${!var:-}" ]]; then
@@ -139,7 +125,7 @@ for var in \
   TAVILY_API_KEY \
   TINYFISH_API_KEY \
   OPENCODE_MODEL \
-  OPENCODE_GO_API_KEY \
+  OPENCODE_API_KEY \
   OPENCODE_SERVICE_PORT
 do
   if [[ -n "${!var:-}" ]]; then
@@ -150,6 +136,35 @@ done
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "Image '$IMAGE' not found. Run ./build.sh first." >&2
   exit 1
+fi
+
+# Share provider credentials but not the host session database. OpenCode V2
+# stores credentials in its SQLite database, so export them from the host and
+# let the entrypoint import them into the container's isolated database.
+AUTH_IMPORT_FILE="$CONTAINER_STATE_DIR/data/auth-import.json"
+umask 077
+HOST_OPENCODE_BIN="${OPENCODE_HOST_CLI:-}"
+if [[ -z "$HOST_OPENCODE_BIN" ]] && command -v opencode >/dev/null 2>&1; then
+  HOST_OPENCODE_BIN="$(command -v opencode)"
+fi
+if [[ -z "$HOST_OPENCODE_BIN" && -x "$HOME/.opencode/bin/opencode" ]]; then
+  HOST_OPENCODE_BIN="$HOME/.opencode/bin/opencode"
+fi
+if [[ -n "$HOST_OPENCODE_BIN" ]] \
+   && "$HOST_OPENCODE_BIN" auth export --standalone >"$AUTH_IMPORT_FILE" 2>/dev/null; then
+  if [[ ! -s "$AUTH_IMPORT_FILE" || "$(tr -d '[:space:]' <"$AUTH_IMPORT_FILE")" == "[]" ]]; then
+    rm -f "$AUTH_IMPORT_FILE"
+    echo "Note: no saved host credentials to share; authenticate inside the container." >&2
+  fi
+else
+  rm -f "$AUTH_IMPORT_FILE"
+  echo "Note: could not export host credentials; authenticate inside the container." >&2
+fi
+
+# Remove an empty auth.json placeholder left by earlier versions. Real files are
+# kept for older images.
+if [[ -f "$CONTAINER_STATE_DIR/data/auth.json" && ! -s "$CONTAINER_STATE_DIR/data/auth.json" ]]; then
+  rm -f "$CONTAINER_STATE_DIR/data/auth.json"
 fi
 
 exec docker run "${DOCKER_ARGS[@]}" "$IMAGE" "$@"
